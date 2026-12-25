@@ -9,6 +9,7 @@ Executa com:  python dns_benchmark.py   (como Administrador para aplicar DNS)
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import sys
 import threading
@@ -90,11 +91,16 @@ class DNSApp(tk.Tk):
         self._started_at = 0.0
         self._is_admin = is_admin()
 
+        self.log_path = core.setup_file_logging()
+        logger.info("INICIO %s %s", APP_TITLE, APP_VERSION)
+        logger.info("AMBIENTE %s admin=%s", core.environment_summary(), self._is_admin)
+
         self._setup_style()
         self._build_ui()
         self._configure_tags()
         self._load_interfaces()
         self.after(self.POLL_MS, self._poll_queue)
+        self._log(f"Registo técnico: {self.log_path}")
 
         if not self._is_admin:
             self._log("⚠ Sem privilégios de Administrador: testes funcionam, "
@@ -195,6 +201,7 @@ class DNSApp(tk.Tk):
         self.export_btn = ttk.Button(actions, text="⤓ Exportar CSV",
                                      command=self._export_csv, state=tk.DISABLED)
         self.export_btn.pack(side=tk.LEFT, padx=6, pady=(10, 0))
+        ttk.Button(actions, text="📄 Abrir logs", command=self._open_logs).pack(side=tk.LEFT, padx=6, pady=(10, 0))
 
         self.profile_hint = ttk.Label(actions, text="", style="CardMuted.TLabel")
         self.profile_hint.pack(side=tk.RIGHT, pady=(10, 0))
@@ -260,6 +267,17 @@ class DNSApp(tk.Tk):
         self.log_area.insert(tk.END, f"{time.strftime('%H:%M:%S')}  {msg}\n")
         self.log_area.see(tk.END)
         self.log_area.configure(state=tk.DISABLED)
+        logger.info("GUI %s", msg)
+
+    def _open_logs(self) -> None:
+        folder = os.path.dirname(self.log_path)
+        try:
+            if sys.platform == "win32":
+                os.startfile(folder)  # type: ignore[attr-defined]
+            else:
+                messagebox.showinfo("Logs", f"Ficheiro de registo:\n{self.log_path}")
+        except OSError as exc:
+            messagebox.showerror("Logs", f"Não foi possível abrir a pasta:\n{exc}\n\n{self.log_path}")
 
     def _set_buttons(self, busy: bool) -> None:
         has_results = bool(self.results)
@@ -360,6 +378,7 @@ class DNSApp(tk.Tk):
 
     def _worker(self, include_online: bool, profile: Profile) -> None:
         """Corre em thread separada. Só usa a fila para falar com a GUI."""
+        logger.info("TESTE inicio perfil=%s lista_online=%s", profile.key, include_online)
         try:
             servers = list(core.EMBEDDED_DNS)
             if include_online:
@@ -373,6 +392,7 @@ class DNSApp(tk.Tk):
             bench = DNSBenchmark(servers, core.TEST_DOMAINS, timeout=2.0,
                                  attempts_per_domain=3, profile=profile)
             results = bench.run(progress_callback=lambda r: self._queue.put(("result", r)))
+            logger.info("TESTE fim servidores=%d", len(results))
             self._queue.put(("done", results))
         except Exception as exc:  # pragma: no cover
             logger.exception("Erro no benchmark")

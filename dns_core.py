@@ -11,9 +11,14 @@ from __future__ import annotations
 
 import csv
 import ipaddress
-from collections import Counter
 import logging
+import logging.handlers
+import os
+import platform
 import statistics
+import sys
+import tempfile
+from collections import Counter
 import subprocess
 import time
 import urllib.request
@@ -23,8 +28,61 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 import dns.exception
 import dns.resolver
+import dns.version
 
 logger = logging.getLogger(__name__)
+
+LOG_FILE_NAME = "dns_benchmark.log"
+
+
+def default_log_dir() -> str:
+    """Pasta 'logs' ao lado do programa; se não for gravável, usa a pasta temporária."""
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    try:
+        os.makedirs(here, exist_ok=True)
+        probe_path = os.path.join(here, ".write_test")
+        with open(probe_path, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        os.remove(probe_path)
+        return here
+    except OSError:
+        fallback = os.path.join(tempfile.gettempdir(), "dns_benchmark_logs")
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
+
+
+def setup_file_logging(log_dir: Optional[str] = None) -> str:
+    """
+    Regista tudo (DEBUG) num ficheiro com rotação (2 MB × 3 ficheiros).
+    Devolve o caminho do ficheiro para o mostrar na interface.
+    """
+    log_dir = log_dir or default_log_dir()
+    path = os.path.join(log_dir, LOG_FILE_NAME)
+    handler = logging.handlers.RotatingFileHandler(
+        path, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s.%(msecs)03d [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S"))
+    handler.setLevel(logging.DEBUG)
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)
+    # Evita handlers duplicados se for chamado de novo (ex.: testes).
+    for h in list(root.handlers):
+        if isinstance(h, logging.handlers.RotatingFileHandler) and getattr(h, "baseFilename", "") == path:
+            root.removeHandler(h)
+            h.close()
+    root.addHandler(handler)
+    return path
+
+
+def environment_summary() -> str:
+    try:
+        dnspy = dns.version.version  # type: ignore[attr-defined]
+    except Exception:
+        dnspy = "desconhecido"
+    return (f"python={sys.version.split()[0]} plataforma={platform.platform()} "
+            f"dnspython={dnspy} profiles={','.join(PROFILES)} "
+            f"abort_after={ABORT_AFTER_CONSECUTIVE_FAILURES}")
 
 USER_AGENT = "DNSBenchmark/3.0"
 PUBLIC_DNS_URL = "https://public-dns.info/nameservers.txt"
@@ -220,13 +278,20 @@ class DNSBenchmark:
             try:
                 resolver.resolve(domain, qtype)
             except dns.exception.DNSException as exc:  # timeout, NXDOMAIN, NoAnswer...
+                ms = (time.perf_counter() - start) * 1000.0
                 failures[type(exc).__name__] += 1
+                logger.debug("FALHA server=%s ip=%s dominio=%s tipo=%s erro=%s tempo=%.1fms",
+                             server["name"], ip, domain, qtype, type(exc).__name__, ms)
                 return None
             except Exception as exc:  # pragma: no cover - defensivo
                 failures[type(exc).__name__] += 1
-                logger.debug("Erro inesperado em %s (%s): %s", server["name"], ip, exc)
+                logger.debug("ERRO-INESPERADO server=%s ip=%s dominio=%s erro=%r",
+                             server["name"], ip, domain, exc)
                 return None
-            return (time.perf_counter() - start) * 1000.0
+            ms = (time.perf_counter() - start) * 1000.0
+            logger.debug("OK server=%s ip=%s dominio=%s tipo=%s tempo=%.1fms",
+                         server["name"], ip, domain, qtype, ms)
+            return ms
 
         # Aquecimento: uma consulta descartada (não conta para as estatísticas).
         probe(self.domains[0])
@@ -269,6 +334,10 @@ class DNSBenchmark:
         result.success_rate = round(successes / total * 100.0, 1) if total else 0.0
         result.score = result.compute_score(self.profile)
         result.status = result.classify()
+        logger.info("RESULTADO server=%s ip=%s mediana=%.2fms p95=%.2fms jitter=%.2fms "
+                    "sucesso=%.1f%% (%d/%d) estado=%s erros=[%s]",
+                    result.name, ip, result.avg_latency, result.p95, result.jitter,
+                    result.success_rate, successes, total, result.status, result.error)
         return result
 
     def run(self, progress_callback: Optional[ProgressCallback] = None) -> List[BenchmarkResult]:

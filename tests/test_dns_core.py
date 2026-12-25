@@ -273,3 +273,30 @@ def test_dead_server_is_aborted_early(monkeypatch):
 
 def test_default_workers_is_low_to_avoid_udp_bursts():
     assert DNSBenchmark([], ["a.com"]).max_workers <= 4
+
+
+def test_file_logging_records_each_probe(tmp_path, monkeypatch):
+    import logging
+
+    class Dead(FakeResolver):
+        def resolve(self, domain, qtype):
+            import dns.exception
+            raise dns.exception.Timeout()
+
+    monkeypatch.setattr(core.dns.resolver, "Resolver", Dead)
+    path = core.setup_file_logging(str(tmp_path))
+    try:
+        DNSBenchmark([{"name": "dead", "ipv4": "10.9.9.9", "ipv6": ""}],
+                     ["a.com", "b.com"], attempts_per_domain=1).run()
+        for h in logging.getLogger().handlers:
+            h.flush()
+        text = open(path, encoding="utf-8").read()
+        assert "FALHA server=dead" in text
+        assert "RESULTADO server=dead" in text
+        assert "erro=Timeout" in text
+        assert core.environment_summary().startswith("python=")
+    finally:
+        for h in list(logging.getLogger().handlers):
+            if getattr(h, "baseFilename", "") == path:
+                logging.getLogger().removeHandler(h)
+                h.close()
