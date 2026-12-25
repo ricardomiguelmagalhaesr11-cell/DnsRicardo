@@ -266,7 +266,7 @@ def test_dead_server_is_aborted_early(monkeypatch):
                      domains, attempts_per_domain=3).benchmark_server(
         {"name": "dead", "ipv4": "10.9.9.9", "ipv6": ""})
     assert r.status == "Ruim"
-    assert r.error.startswith("Interrompido")
+    assert "interrompido" in r.error and "Timeout" in r.error
     # aquecimento (1) + 4 falhas seguidas, em vez de 1 + 24 consultas
     assert len(calls) == 1 + core.ABORT_AFTER_CONSECUTIVE_FAILURES
 

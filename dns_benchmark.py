@@ -400,6 +400,9 @@ class DNSApp(tk.Tk):
 
     def _on_result(self, r: BenchmarkResult) -> None:
         self.results.append(r)
+        if r.success_rate < 100:
+            # Diagnóstico: mostra o motivo das falhas no registo.
+            self._log(f"{r.name}: {r.success_rate:.0f}% sucesso — {r.error or 'sem detalhes'}")
         tag = r.status if r.status in core.STATUS_COLORS else "Pendente"
         self.tree.insert("", tk.END, values=row_values(r), tags=(tag,))
         self.progress.configure(value=len(self.results))

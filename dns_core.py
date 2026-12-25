@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import ipaddress
+from collections import Counter
 import logging
 import statistics
 import subprocess
@@ -211,14 +212,18 @@ class DNSBenchmark:
         # cache local e não o servidor, o que falseava latência e jitter.
         resolver.cache = None
 
+        failures: Counter = Counter()
+
         def probe(domain: str) -> Optional[float]:
             """Uma consulta. Devolve a latência em ms, ou None se falhar."""
             start = time.perf_counter()
             try:
                 resolver.resolve(domain, qtype)
-            except dns.exception.DNSException:  # timeout, NXDOMAIN, NoAnswer...
+            except dns.exception.DNSException as exc:  # timeout, NXDOMAIN, NoAnswer...
+                failures[type(exc).__name__] += 1
                 return None
             except Exception as exc:  # pragma: no cover - defensivo
+                failures[type(exc).__name__] += 1
                 logger.debug("Erro inesperado em %s (%s): %s", server["name"], ip, exc)
                 return None
             return (time.perf_counter() - start) * 1000.0
@@ -255,8 +260,11 @@ class DNSBenchmark:
             idx = min(len(ordered) - 1, max(0, round(0.95 * len(ordered)) - 1))
             result.p95 = round(ordered[idx], 2)
 
+        # Diagnóstico: o que correu mal (ex.: Timeout, NXDOMAIN, NoNameservers).
+        parts = [f"{k}×{v}" for k, v in failures.most_common()]
         if aborted:
-            result.error = f"Interrompido após {ABORT_AFTER_CONSECUTIVE_FAILURES} falhas seguidas"
+            parts.insert(0, f"interrompido após {ABORT_AFTER_CONSECUTIVE_FAILURES} falhas seguidas")
+        result.error = "; ".join(parts)
 
         result.success_rate = round(successes / total * 100.0, 1) if total else 0.0
         result.score = result.compute_score(self.profile)
