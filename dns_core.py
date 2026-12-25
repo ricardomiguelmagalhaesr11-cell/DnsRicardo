@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import ipaddress
 import logging
+import statistics
 import subprocess
 import time
 import urllib.request
@@ -118,8 +119,9 @@ class BenchmarkResult:
     name: str
     ipv4: str
     ipv6: str
-    avg_latency: float = 0.0
-    jitter: float = 0.0
+    avg_latency: float = 0.0   # mediana (p50) das respostas bem-sucedidas, em ms
+    jitter: float = 0.0        # desvio-padrão das respostas, em ms
+    p95: float = 0.0           # percentil 95, em ms
     success_rate: float = 0.0
     score: float = 0.0
     status: str = "Pendente"
@@ -158,7 +160,7 @@ class BenchmarkResult:
 def describe_result(result: BenchmarkResult, profile: Profile = DEFAULT_PROFILE) -> str:
     """Texto curto, em português, a explicar porque um servidor foi escolhido."""
     return (
-        f"{result.name}: {result.avg_latency:.1f} ms de latência média, "
+        f"{result.name}: {result.avg_latency:.1f} ms de latência (mediana), "
         f"jitter de {result.jitter:.1f} ms e {result.success_rate:.0f}% de sucesso. "
         f"Pontuação {result.score:.0f} no perfil «{profile.label}»."
     )
@@ -170,16 +172,22 @@ def describe_result(result: BenchmarkResult, profile: Profile = DEFAULT_PROFILE)
 ProgressCallback = Callable[[BenchmarkResult], None]
 
 
+# Paragem antecipada: após N falhas seguidas o servidor é dado como inacessível.
+ABORT_AFTER_CONSECUTIVE_FAILURES = 4
+
+
 class DNSBenchmark:
     def __init__(self, servers: Sequence[Dict[str, Any]], domains: Sequence[str],
                  timeout: float = 2.0, attempts_per_domain: int = 3,
-                 profile: Profile = DEFAULT_PROFILE, max_workers: int = 16):
+                 profile: Profile = DEFAULT_PROFILE, max_workers: int = 4):
         self.servers = list(servers)
         self.domains = list(domains)
         self.timeout = timeout
         self.attempts = max(1, attempts_per_domain)
         self.profile = profile
-        self.max_workers = max_workers
+        # Poucos workers em paralelo: rajadas grandes de UDP causam perda de
+        # pacotes no router/ISP, o que se confunde com servidores lentos.
+        self.max_workers = max(1, max_workers)
 
     def benchmark_server(self, server: Dict[str, Any]) -> BenchmarkResult:
         result = BenchmarkResult(
@@ -203,29 +211,52 @@ class DNSBenchmark:
         # cache local e não o servidor, o que falseava latência e jitter.
         resolver.cache = None
 
+        def probe(domain: str) -> Optional[float]:
+            """Uma consulta. Devolve a latência em ms, ou None se falhar."""
+            start = time.perf_counter()
+            try:
+                resolver.resolve(domain, qtype)
+            except dns.exception.DNSException:  # timeout, NXDOMAIN, NoAnswer...
+                return None
+            except Exception as exc:  # pragma: no cover - defensivo
+                logger.debug("Erro inesperado em %s (%s): %s", server["name"], ip, exc)
+                return None
+            return (time.perf_counter() - start) * 1000.0
+
+        # Aquecimento: uma consulta descartada (não conta para as estatísticas).
+        probe(self.domains[0])
+
         latencies: List[float] = []
         successes = 0
         total = 0
+        consecutive_failures = 0
+        aborted = False
 
         for domain in self.domains:
             for _ in range(self.attempts):
                 total += 1
-                start = time.perf_counter()
-                try:
-                    resolver.resolve(domain, qtype)
-                except dns.exception.DNSException:  # timeout, NXDOMAIN, NoAnswer...
+                elapsed = probe(domain)
+                if elapsed is None:
+                    consecutive_failures += 1
+                    if consecutive_failures >= ABORT_AFTER_CONSECUTIVE_FAILURES:
+                        aborted = True
+                        break
                     continue
-                except Exception as exc:  # pragma: no cover - defensivo
-                    logger.debug("Erro inesperado em %s (%s): %s", server["name"], ip, exc)
-                    continue
-                latencies.append((time.perf_counter() - start) * 1000.0)
+                consecutive_failures = 0
                 successes += 1
+                latencies.append(elapsed)
+            if aborted:
+                break
 
         if latencies:
-            avg = sum(latencies) / len(latencies)
-            variance = sum((x - avg) ** 2 for x in latencies) / len(latencies)
-            result.avg_latency = round(avg, 2)
-            result.jitter = round(variance ** 0.5, 2)
+            result.avg_latency = round(statistics.median(latencies), 2)
+            result.jitter = round(statistics.pstdev(latencies), 2) if len(latencies) > 1 else 0.0
+            ordered = sorted(latencies)
+            idx = min(len(ordered) - 1, max(0, round(0.95 * len(ordered)) - 1))
+            result.p95 = round(ordered[idx], 2)
+
+        if aborted:
+            result.error = f"Interrompido após {ABORT_AFTER_CONSECUTIVE_FAILURES} falhas seguidas"
 
         result.success_rate = round(successes / total * 100.0, 1) if total else 0.0
         result.score = result.compute_score(self.profile)

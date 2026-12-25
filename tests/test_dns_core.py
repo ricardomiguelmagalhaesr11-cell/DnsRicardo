@@ -224,3 +224,52 @@ def test_export_csv_roundtrip(tmp_path):
     assert rows[0] == core.CSV_FIELDS
     assert rows[1][0] == "Cloudflare"
     assert rows[1][3] == "12.50"
+
+
+# ------------------------------------------- medição robusta (v3.1)
+def test_latency_uses_median_so_one_spike_does_not_dominate(monkeypatch):
+    # Cronómetro falso: 1 aquecimento + 6 medições (ms): 10, 12, 11, 900, 10, 11
+    durations_ms = [10, 12, 11, 900, 10, 11]
+    readings = [0.0, 0.001]  # aquecimento: início, fim
+    for d in durations_ms:
+        readings += [0.0, d / 1000.0]
+    clock = iter(readings)
+    monkeypatch.setattr(core.time, "perf_counter", lambda: next(clock))
+
+    class Ok(FakeResolver):
+        def resolve(self, domain, qtype):
+            return None
+
+    monkeypatch.setattr(core.dns.resolver, "Resolver", Ok)
+    server = {"name": "s", "ipv4": "1.1.1.1", "ipv6": ""}
+    r = DNSBenchmark([server], ["a.com", "b.com", "c.com"], attempts_per_domain=2).benchmark_server(server)
+    assert r.success_rate == 100.0
+    assert r.avg_latency == pytest.approx(11.0)   # mediana; a média seria ~160 ms
+    assert r.p95 == pytest.approx(900.0)
+
+
+def test_dead_server_is_aborted_early(monkeypatch):
+    calls = []
+
+    class Dead:
+        def __init__(self, configure=False):
+            self.nameservers = []
+            self.cache = object()
+        def resolve(self, domain, qtype):
+            calls.append(domain)
+            import dns.exception
+            raise dns.exception.Timeout()
+
+    monkeypatch.setattr(core.dns.resolver, "Resolver", Dead)
+    domains = [f"d{i}.com" for i in range(8)]
+    r = DNSBenchmark([{"name": "dead", "ipv4": "10.9.9.9", "ipv6": ""}],
+                     domains, attempts_per_domain=3).benchmark_server(
+        {"name": "dead", "ipv4": "10.9.9.9", "ipv6": ""})
+    assert r.status == "Ruim"
+    assert r.error.startswith("Interrompido")
+    # aquecimento (1) + 4 falhas seguidas, em vez de 1 + 24 consultas
+    assert len(calls) == 1 + core.ABORT_AFTER_CONSECUTIVE_FAILURES
+
+
+def test_default_workers_is_low_to_avoid_udp_bursts():
+    assert DNSBenchmark([], ["a.com"]).max_workers <= 4
